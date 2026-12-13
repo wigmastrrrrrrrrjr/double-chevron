@@ -1,13 +1,17 @@
 # Double Chevron
 
-A mobile-first game engine in Rust. **Version 0.0.1 — First Light**: one
-sprite on screen on Android and desktop, through two renderers.
+A mobile-first game engine in Rust. **Version 0.0.2 — Sprite Core** (in
+development; `0.0.1` First Light is released):
 
-- **GPU path:** `wgpu` (Vulkan on Android) + `winit`, one textured quad.
-- **CPU fallback:** `dc-render-cpu`, a software rasterizer presenting via
-  `softbuffer` on desktop. Selected automatically when GPU init fails,
-  or forced with `--cpu`. The selection reason is logged and shown in
-  the window title together with live frame stats.
+- **GPU path:** `wgpu` (Vulkan on Android) + `winit`, instanced sprite
+  batching — 1,000+ sprites in **one draw call**.
+- **CPU fallback:** `dc-render-cpu` software rasterizer drawing the same
+  instance list. Selected automatically when GPU init fails, or forced
+  with `--cpu`. The selection reason is logged and shown in the window
+  title together with live frame stats and instance counts.
+- **0.0.2 additions:** shelf-packed atlas, `Camera2D` (zoom, parallax,
+  pixel-perfect snapping), **9-slice** with seam-free integer tiling,
+  tiled background field.
 - **Lifecycle:** create / resize / rotate / suspend-resume via winit,
   surface loss handled by skipping frames and reconfiguring on resize.
 
@@ -51,8 +55,8 @@ the headless CPU shot, builds the signed APK, verifies it with
 
 ## Roadmap
 
-`0.0.1` is the first step of the version plan in `/root/featureplans.md`
-§14.3. Next: `0.0.2` — batching, atlas, camera, **9-slice**.
+`0.0.1` First Light is released. `0.0.2` Sprite Core (above) is in
+development. Next after that: `0.0.3` — text & touch.
 
 ## License
 

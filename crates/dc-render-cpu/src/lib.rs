@@ -8,6 +8,8 @@
 //! sampling and source-over alpha blending, clipped to the framebuffer.
 //! Tile binning, dirty rectangles and SIMD land in later 0.0.x versions.
 
+pub mod batch;
+
 /// An unpremultiplied RGBA sprite / image.
 #[derive(Debug, Clone)]
 pub struct Image {

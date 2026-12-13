@@ -324,11 +324,11 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "dc-core"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "dc-render-cpu"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "dispatch"
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "double-chevron"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "android-activity",
  "bytemuck",

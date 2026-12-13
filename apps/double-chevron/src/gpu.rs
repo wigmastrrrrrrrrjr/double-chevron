@@ -1,19 +1,16 @@
-//! wgpu GPU renderer for 0.0.1: one textured quad, clear colour, resize.
+//! wgpu GPU renderer (0.0.2): instanced sprite batch, one draw call.
 //!
-//! The scene is deliberately the smallest useful thing — a single centered
-//! sprite — rendered through the same pipeline shape later versions grow
-//! (render graph, batching, materials). An offscreen path renders the
-//! identical scene to a PPM for headless golden-image checks.
+//! Instances arrive as `dc_render_cpu::batch::SpriteInstance` — the exact
+//! list the CPU path draws — and are uploaded to an instanced vertex
+//! buffer. The shader reconstructs each quad from corner + instance
+//! rects, sampling the single-page atlas built in `scene.rs`.
 
 use std::sync::Arc;
 
+use dc_render_cpu::batch::SpriteInstance;
 use dc_render_cpu::Image;
 use wgpu::util::DeviceExt;
 
-use crate::sprite::chevron_sprite;
-
-/// Clear colour in *linear* space, equal to sRGB `(11, 11, 12)` — the CPU
-/// path writes those bytes directly, so the GPU clear must pre-convert.
 pub const BACKGROUND: wgpu::Color = wgpu::Color {
     r: 0.003_346_5,
     g: 0.003_346_5,
@@ -21,9 +18,12 @@ pub const BACKGROUND: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
+pub const MAX_INSTANCES: usize = 8192;
+
 const SHADER: &str = r#"
 struct Uniforms {
-    scale: vec2<f32>,
+    viewport: vec2<f32>,
+    atlas_size: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -33,49 +33,112 @@ struct Uniforms {
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) tint: vec4<f32>,
 };
 
 @vertex
-fn vs(@location(0) p: vec2<f32>) -> VsOut {
+fn vs(
+    @location(0) corner: vec2<f32>,
+    @location(1) dst: vec4<f32>,
+    @location(2) src: vec4<f32>,
+    @location(3) tint: vec4<f32>,
+) -> VsOut {
     var o: VsOut;
-    o.pos = vec4<f32>(p * u.scale, 0.0, 1.0);
-    o.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    let px = dst.xy + corner * dst.zw;
+    o.pos = vec4<f32>(px.x / u.viewport.x * 2.0 - 1.0, 1.0 - px.y / u.viewport.y * 2.0, 0.0, 1.0);
+    o.uv = (src.xy + corner * src.zw) / u.atlas_size;
+    o.tint = tint;
     return o;
 }
 
 @fragment
 fn fs(i: VsOut) -> @location(0) vec4<f32> {
-    return textureSample(tex, samp, i.uv);
+    return textureSample(tex, samp, i.uv) * i.tint;
 }
 "#;
 
-const QUAD: [f32; 12] = [
-    -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0,
+const CORNERS: [f32; 12] = [
+    0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0,
 ];
 
-fn make_pipeline(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuInstance {
+    dst: [f32; 4],
+    src: [f32; 4],
+    tint: [f32; 4],
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn to_gpu(instances: &[SpriteInstance]) -> Vec<GpuInstance> {
+    instances
+        .iter()
+        .take(MAX_INSTANCES)
+        .map(|i| GpuInstance {
+            dst: [i.dst.x as f32, i.dst.y as f32, i.dst.w as f32, i.dst.h as f32],
+            src: [i.src.x as f32, i.src.y as f32, i.src.w as f32, i.src.h as f32],
+            // Tint is applied in linear space on GPU; convert so the result
+            // matches the CPU path's byte-space tint after sRGB encoding.
+            tint: [
+                srgb_to_linear(i.tint[0] as f32 / 255.0),
+                srgb_to_linear(i.tint[1] as f32 / 255.0),
+                srgb_to_linear(i.tint[2] as f32 / 255.0),
+                i.tint[3] as f32 / 255.0,
+            ],
+        })
+        .collect()
+}
+
+fn make_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("dc-shader"),
         source: wgpu::ShaderSource::Wgsl(SHADER.into()),
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("dc-sprite-pipeline"),
+        label: Some("dc-sprite-batch-pipeline"),
         layout: None,
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs"),
-            buffers: &[wgpu::VertexBufferLayout {
-                array_stride: 8,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &[wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x2,
-                }],
-            }],
+            buffers: &[
+                wgpu::VertexBufferLayout {
+                    array_stride: 8,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: wgpu::VertexFormat::Float32x2,
+                    }],
+                },
+                wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GpuInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 16,
+                            shader_location: 2,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 32,
+                            shader_location: 3,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                    ],
+                },
+            ],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         primitive: wgpu::PrimitiveState {
@@ -108,12 +171,12 @@ fn make_pipeline(
     })
 }
 
-fn sprite_texture(device: &wgpu::Device, queue: &wgpu::Queue, sprite: &Image) -> wgpu::Texture {
+fn atlas_texture(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &Image) -> wgpu::Texture {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("dc-sprite"),
+        label: Some("dc-atlas"),
         size: wgpu::Extent3d {
-            width: sprite.width,
-            height: sprite.height,
+            width: atlas.width,
+            height: atlas.height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -130,15 +193,15 @@ fn sprite_texture(device: &wgpu::Device, queue: &wgpu::Queue, sprite: &Image) ->
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &sprite.pixels,
+        &atlas.pixels,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(sprite.width * 4),
-            rows_per_image: Some(sprite.height),
+            bytes_per_row: Some(atlas.width * 4),
+            rows_per_image: Some(atlas.height),
         },
         wgpu::Extent3d {
-            width: sprite.width,
-            height: sprite.height,
+            width: atlas.width,
+            height: atlas.height,
             depth_or_array_layers: 1,
         },
     );
@@ -156,8 +219,8 @@ fn make_bind_group(
         address_mode_u: wgpu::AddressMode::ClampToEdge,
         address_mode_v: wgpu::AddressMode::ClampToEdge,
         address_mode_w: wgpu::AddressMode::ClampToEdge,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
         mipmap_filter: wgpu::FilterMode::Nearest,
         ..Default::default()
     });
@@ -185,20 +248,27 @@ fn make_bind_group(
 fn uniform_buffer(device: &wgpu::Device) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("dc-uniforms"),
-        size: 8,
+        size: 16,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
 }
 
-/// Uniform scale keeping the square sprite square and centered.
-fn sprite_scale(width: u32, height: u32) -> [f32; 2] {
-    let aspect = width.max(1) as f32 / height.max(1) as f32;
-    if aspect >= 1.0 {
-        [0.8 / aspect, 0.8]
-    } else {
-        [0.8, 0.8 * aspect]
-    }
+fn corners_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("dc-corners"),
+        contents: bytemuck::cast_slice(&CORNERS),
+        usage: wgpu::BufferUsages::VERTEX,
+    })
+}
+
+fn instance_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("dc-instances"),
+        size: (MAX_INSTANCES * std::mem::size_of::<GpuInstance>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 pub struct GpuRenderer {
@@ -209,11 +279,13 @@ pub struct GpuRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
-    quad: wgpu::Buffer,
+    corners: wgpu::Buffer,
+    instances: wgpu::Buffer,
+    atlas_size: [f32; 2],
 }
 
 impl GpuRenderer {
-    pub async fn new(window: Arc<winit::window::Window>) -> Result<Self, String> {
+    pub async fn new(window: Arc<winit::window::Window>, atlas: &Image) -> Result<Self, String> {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance
@@ -265,16 +337,12 @@ impl GpuRenderer {
 
         let pipeline = make_pipeline(&device, format);
         let uniform = uniform_buffer(&device);
-        let sprite = chevron_sprite();
-        let texture = sprite_texture(&device, &queue, &sprite);
+        let texture = atlas_texture(&device, &queue, atlas);
         let bind_group = make_bind_group(&device, &pipeline, &uniform, &texture);
-        let quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("dc-quad"),
-            contents: bytemuck::cast_slice(&QUAD),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
+        let corners = corners_buffer(&device);
+        let instances = instance_buffer(&device);
 
-        let mut renderer = Self {
+        Ok(Self {
             surface,
             config,
             device,
@@ -282,10 +350,10 @@ impl GpuRenderer {
             pipeline,
             bind_group,
             uniform,
-            quad,
-        };
-        renderer.resize(size.width, size.height);
-        Ok(renderer)
+            corners,
+            instances,
+            atlas_size: [atlas.width as f32, atlas.height as f32],
+        })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -295,15 +363,30 @@ impl GpuRenderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-        self.queue
-            .write_buffer(&self.uniform, 0, bytemuck::cast_slice(&sprite_scale(width, height)));
     }
 
-    pub fn render(&mut self) -> Result<(), String> {
+    /// Draw the whole batch in one instanced draw call.
+    pub fn render(&mut self, instances: &[SpriteInstance]) -> Result<(), String> {
         let frame = self
             .surface
             .get_current_texture()
             .map_err(|e| format!("get_current_texture: {e:?}"))?;
+        let gpu_instances = to_gpu(instances);
+        self.queue.write_buffer(
+            &self.instances,
+            0,
+            bytemuck::cast_slice(&gpu_instances),
+        );
+        self.queue.write_buffer(
+            &self.uniform,
+            0,
+            bytemuck::cast_slice(&[
+                self.config.width as f32,
+                self.config.height as f32,
+                self.atlas_size[0],
+                self.atlas_size[1],
+            ]),
+        );
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .device
@@ -327,8 +410,9 @@ impl GpuRenderer {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_vertex_buffer(0, self.quad.slice(..));
-            pass.draw(0..6, 0..1);
+            pass.set_vertex_buffer(0, self.corners.slice(..));
+            pass.set_vertex_buffer(1, self.instances.slice(..));
+            pass.draw(0..6, 0..gpu_instances.len() as u32);
         }
         self.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
@@ -336,11 +420,14 @@ impl GpuRenderer {
     }
 }
 
-/// Render the same centered-sprite scene offscreen and write a PPM.
-/// Returns the adapter name, or an error such as "no GPU adapter"
-/// (the caller then knows headless GPU output is unavailable here).
+/// Render the shared demo scene offscreen and write a PPM.
 pub fn render_offscreen_ppm(path: &std::path::Path, size: u32) -> Result<String, String> {
     pollster::block_on(async move {
+        let scene = crate::scene::build_scene(
+            size as i32,
+            size as i32,
+            &dc_core::Camera2D::default(),
+        );
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -367,18 +454,21 @@ pub fn render_offscreen_ppm(path: &std::path::Path, size: u32) -> Result<String,
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let pipeline = make_pipeline(&device, format);
         let uniform = uniform_buffer(&device);
-        let sprite = chevron_sprite();
-        let texture = sprite_texture(&device, &queue, &sprite);
+        let texture = atlas_texture(&device, &queue, &scene.atlas.image);
         let bind_group = make_bind_group(&device, &pipeline, &uniform, &texture);
-        let quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("dc-quad"),
-            contents: bytemuck::cast_slice(&QUAD),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
+        let corners = corners_buffer(&device);
+        let instances_buf = instance_buffer(&device);
+        let gpu_instances = to_gpu(&scene.instances);
+        queue.write_buffer(&instances_buf, 0, bytemuck::cast_slice(&gpu_instances));
         queue.write_buffer(
             &uniform,
             0,
-            bytemuck::cast_slice(&sprite_scale(size, size)),
+            bytemuck::cast_slice(&[
+                size as f32,
+                size as f32,
+                scene.atlas.image.width as f32,
+                scene.atlas.image.height as f32,
+            ]),
         );
 
         let out = device.create_texture(&wgpu::TextureDescriptor {
@@ -425,8 +515,9 @@ pub fn render_offscreen_ppm(path: &std::path::Path, size: u32) -> Result<String,
             });
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.set_vertex_buffer(0, quad.slice(..));
-            pass.draw(0..6, 0..1);
+            pass.set_vertex_buffer(0, corners.slice(..));
+            pass.set_vertex_buffer(1, instances_buf.slice(..));
+            pass.draw(0..6, 0..gpu_instances.len() as u32);
         }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -477,7 +568,12 @@ pub fn render_offscreen_ppm(path: &std::path::Path, size: u32) -> Result<String,
         file.write_all(format!("P6\n{size} {size}\n255\n").as_bytes())
             .map_err(|e| e.to_string())?;
         file.write_all(&rgb).map_err(|e| e.to_string())?;
-        Ok(format!("{} ({:?})", info.name, info.backend))
+        Ok(format!(
+            "{} ({:?}), {} instances, 1 draw call",
+            info.name,
+            info.backend,
+            gpu_instances.len()
+        ))
     })
 }
 

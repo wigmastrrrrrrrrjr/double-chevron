@@ -5,7 +5,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use dc_core::{FrameStats, RendererChoice, RendererKind};
+use dc_core::{Camera2D, FrameStats, RendererChoice, RendererKind};
+use dc_render_cpu::batch::{render_instances, SpriteInstance};
 use dc_render_cpu::{Framebuffer, Image};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -14,7 +15,6 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::gpu::{log, GpuRenderer};
-use crate::sprite::chevron_sprite;
 
 pub const BACKGROUND_RGBA: [u8; 4] = [11, 11, 12, 255];
 
@@ -51,12 +51,13 @@ impl CpuPresenter {
         })
     }
 
-    fn present(&mut self, sprite: &Image, width: u32, height: u32) {
+    fn present(&mut self, atlas: &Image, instances: &[SpriteInstance], width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
         }
         self.fb.resize(width, height);
-        render_cpu_scene(&mut self.fb, sprite);
+        self.fb.clear(BACKGROUND_RGBA);
+        render_instances(&mut self.fb, atlas, instances);
         let Some(width_nz) = std::num::NonZeroU32::new(width) else {
             return;
         };
@@ -90,12 +91,13 @@ impl CpuPresenter {
         })
     }
 
-    fn present(&mut self, sprite: &Image, width: u32, height: u32) {
+    fn present(&mut self, atlas: &Image, instances: &[SpriteInstance], width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
         }
         self.fb.resize(width, height);
-        render_cpu_scene(&mut self.fb, sprite);
+        self.fb.clear(BACKGROUND_RGBA);
+        render_instances(&mut self.fb, atlas, instances);
         log::info("cpu presenter ready (Android window presenting arrives in a later 0.0.x)");
     }
 }
@@ -110,8 +112,8 @@ struct App {
     choice: Option<RendererChoice>,
     window: Option<Arc<Window>>,
     backend: Option<Backend>,
-    sprite: Image,
     stats: FrameStats,
+    started: Instant,
     last_log: Instant,
 }
 
@@ -122,8 +124,8 @@ impl App {
             choice: None,
             window: None,
             backend: None,
-            sprite: chevron_sprite(),
             stats: FrameStats::new(),
+            started: Instant::now(),
             last_log: Instant::now(),
         }
     }
@@ -133,17 +135,18 @@ impl App {
             event_loop
                 .create_window(
                     WindowAttributes::default()
-                        .with_title("Double Chevron 0.0.1 — First Light")
+                        .with_title(format!("Double Chevron {} — Sprite Core", crate::VERSION))
                         .with_inner_size(winit::dpi::LogicalSize::new(960.0, 640.0)),
                 )
                 .expect("create window"),
         );
 
+        let atlas_image = crate::scene::build_atlas().image;
         let backend = match self.forced {
             Some(RendererKind::Cpu) => {
                 HardwareFallback::cpu(window.clone(), "user forced --cpu")
             }
-            Some(RendererKind::Gpu) => match pollster::block_on(GpuRenderer::new(window.clone())) {
+            Some(RendererKind::Gpu) => match pollster::block_on(GpuRenderer::new(window.clone(), &atlas_image)) {
                 Ok(gpu) => (Backend::Gpu(Box::new(gpu)), RendererChoice::gpu("user forced --gpu")),
                 Err(e) => {
                     log::info(&format!("--gpu requested but GPU init failed: {e}; exiting"));
@@ -151,7 +154,7 @@ impl App {
                     return;
                 }
             },
-            None => match pollster::block_on(GpuRenderer::new(window.clone())) {
+            None => match pollster::block_on(GpuRenderer::new(window.clone(), &atlas_image)) {
                 Ok(gpu) => (Backend::Gpu(Box::new(gpu)), RendererChoice::gpu("wgpu adapter created")),
                 Err(e) => {
                     log::info(&format!("GPU unavailable ({e}); falling back to CPU renderer"));
@@ -182,9 +185,18 @@ impl App {
             return;
         }
         let started = Instant::now();
+        // Slow pixel-perfect camera pan (world units), deterministic per run second.
+        let t = self.started.elapsed().as_secs_f32();
+        let camera = Camera2D {
+            center: [(t * 24.0).sin() * 60.0, 0.0],
+            zoom: 1.0,
+            pixel_perfect: true,
+        };
+        let scene = crate::scene::build_scene(size.width as i32, size.height as i32, &camera);
+        let instance_count = scene.instances.len();
         match &mut self.backend {
             Some(Backend::Gpu(gpu)) => {
-                if let Err(e) = gpu.render() {
+                if let Err(e) = gpu.render(&scene.instances) {
                     // Lost/outdated surfaces are recovered on the next
                     // resize; a transient error just skips this frame.
                     if self.last_log.elapsed().as_secs() >= 2 {
@@ -193,15 +205,19 @@ impl App {
                     }
                 }
             }
-            Some(Backend::Cpu(cpu)) => cpu.present(&self.sprite, size.width, size.height),
+            Some(Backend::Cpu(cpu)) => {
+                cpu.present(&scene.atlas.image, &scene.instances, size.width, size.height)
+            }
             None => return,
         }
         self.stats.record(started.elapsed().as_secs_f32() * 1000.0);
         if self.stats.frames().is_multiple_of(60) {
             let kind = self.choice.as_ref().map(|c| c.kind.label()).unwrap_or("?");
             window.set_title(&format!(
-                "Double Chevron 0.0.1 — First Light [{}] | {}",
+                "Double Chevron {} — Sprite Core [{}] | {} sprites, 1 draw call | {}",
+                crate::VERSION,
                 kind,
+                instance_count,
                 self.stats.title_suffix()
             ));
         }

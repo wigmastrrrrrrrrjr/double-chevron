@@ -1,10 +1,12 @@
-//! Double Chevron — 0.0.1 First Light.
+//! Double Chevron — 0.0.2 Sprite Core.
 //!
-//! One sprite, two renderers: wgpu on the GPU path, the `dc-render-cpu`
-//! software rasterizer as fallback. See `featureplans.md` §14.4.
+//! Batched sprites from a single-page atlas, drawn identically on the
+//! wgpu GPU path and the `dc-render-cpu` software path: parallax band,
+//! 9-sliced centre panel, stress grid. See `featureplans.md` §14.4.
 
 pub mod app;
 pub mod gpu;
+pub mod scene;
 pub mod sprite;
 
 use std::path::PathBuf;
@@ -12,7 +14,7 @@ use std::path::PathBuf;
 use dc_core::RendererKind;
 use dc_render_cpu::Framebuffer;
 
-pub const VERSION: &str = "0.0.1";
+pub const VERSION: &str = "0.0.2";
 
 #[derive(Debug, Clone)]
 pub enum Mode {
@@ -58,12 +60,18 @@ pub const USAGE: &str = "usage: double-chevron [--cpu|--gpu] [--cpu-shot <path.p
                          --gpu-shot    render one GPU frame to PPM, exit";
 
 pub fn run_cpu_shot(path: &std::path::Path) -> Result<(), String> {
-    let sprite = sprite::chevron_sprite();
+    let scene = scene::build_scene(512, 512, &dc_core::Camera2D::default());
     let mut fb = Framebuffer::new(512, 512);
-    app::render_cpu_scene(&mut fb, &sprite);
+    fb.clear(app::BACKGROUND_RGBA);
+    let stats = dc_render_cpu::batch::render_instances(&mut fb, &scene.atlas.image, &scene.instances);
     fb.write_ppm(path)
         .map_err(|e| format!("write {}: {e}", path.display()))?;
-    println!("[double-chevron] cpu shot written to {}", path.display());
+    println!(
+        "[double-chevron] cpu shot written to {} ({} instances, {} draw call)",
+        path.display(),
+        stats.instances,
+        stats.pages
+    );
     Ok(())
 }
 

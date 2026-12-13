@@ -119,6 +119,61 @@ impl RendererChoice {
     }
 }
 
+/// 2D orthographic camera (plan §4.9): world centre, zoom, and optional
+/// pixel-perfect snapping of the resulting screen offset.
+#[derive(Debug, Clone, Copy)]
+pub struct Camera2D {
+    /// World-space point shown at the centre of the viewport.
+    pub center: [f32; 2],
+    /// Pixels per world unit.
+    pub zoom: f32,
+    /// Snap screen positions to whole pixels (pixel-art mode).
+    pub pixel_perfect: bool,
+}
+
+impl Default for Camera2D {
+    fn default() -> Self {
+        Self {
+            center: [0.0, 0.0],
+            zoom: 1.0,
+            pixel_perfect: true,
+        }
+    }
+}
+
+impl Camera2D {
+    pub fn new(center: [f32; 2], zoom: f32) -> Self {
+        Self {
+            center,
+            zoom,
+            pixel_perfect: true,
+        }
+    }
+
+    /// World to screen for a `view_w`x`view_h` viewport.
+    /// `parallax` < 1 moves the layer slower than the world (0 = fixed HUD).
+    pub fn screen_position(
+        &self,
+        world: [f32; 2],
+        view_w: f32,
+        view_h: f32,
+        parallax: f32,
+    ) -> [f32; 2] {
+        let mut x = (world[0] - self.center[0] * parallax) * self.zoom + view_w * 0.5;
+        let mut y = (world[1] - self.center[1] * parallax) * self.zoom + view_h * 0.5;
+        if self.pixel_perfect {
+            x = x.round();
+            y = y.round();
+        }
+        [x, y]
+    }
+
+    /// World size -> screen size under this camera's zoom.
+    pub fn screen_size(&self, world_size: [f32; 2]) -> [f32; 2] {
+        [world_size[0] * self.zoom, world_size[1] * self.zoom]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +193,25 @@ mod tests {
     fn choice_labels() {
         assert_eq!(RendererChoice::gpu("vulkan").kind.label(), "gpu");
         assert_eq!(RendererChoice::cpu("forced").kind.label(), "cpu");
+    }
+
+    #[test]
+    fn camera_centres_and_parallax() {
+        let cam = Camera2D::default();
+        assert_eq!(cam.screen_position([0.0, 0.0], 800.0, 600.0, 1.0), [400.0, 300.0]);
+        let moved = Camera2D::new([100.0, 0.0], 1.0);
+        assert_eq!(moved.screen_position([100.0, 0.0], 800.0, 600.0, 1.0), [400.0, 300.0]);
+        // Half-speed parallax layer moves half as far for the same camera move.
+        assert_eq!(moved.screen_position([100.0, 0.0], 800.0, 600.0, 0.5), [450.0, 300.0]);
+        // Zoom scales sizes.
+        let zoomed = Camera2D::new([0.0, 0.0], 2.0);
+        assert_eq!(zoomed.screen_size([10.0, 5.0]), [20.0, 10.0]);
+    }
+
+    #[test]
+    fn camera_pixel_perfect_snaps() {
+        let cam = Camera2D::new([0.4, 0.6], 1.0);
+        let p = cam.screen_position([0.0, 0.0], 801.0, 601.0, 1.0);
+        assert_eq!(p, [400.0, 300.0]); // 400.1 / 299.9 snapped
     }
 }

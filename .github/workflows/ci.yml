@@ -93,7 +93,7 @@ jobs:
           "$APKSIGNER" verify --print-certs dist/double-chevron.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: double-chevron-0.0.1-apk
+          name: double-chevron-0.0.2-apk
           path: |
             dist/double-chevron.apk
             dist/double-chevron.apk.sha256
