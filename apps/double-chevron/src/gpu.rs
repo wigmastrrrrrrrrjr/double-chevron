@@ -421,12 +421,21 @@ impl GpuRenderer {
 }
 
 /// Render the shared demo scene offscreen and write a PPM.
-pub fn render_offscreen_ppm(path: &std::path::Path, size: u32) -> Result<String, String> {
+pub fn render_offscreen_ppm(
+    path: &std::path::Path,
+    size: u32,
+    screen: crate::scene::Screen,
+) -> Result<String, String> {
     pollster::block_on(async move {
+        let ui = crate::scene::UiState {
+            screen,
+            ..crate::scene::UiState::default()
+        };
         let scene = crate::scene::build_scene(
             size as i32,
             size as i32,
             &dc_core::Camera2D::default(),
+            &ui,
         );
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let adapter = instance

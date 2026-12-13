@@ -12,6 +12,12 @@ development; `0.0.1` First Light is released):
 - **0.0.2 additions:** shelf-packed atlas, `Camera2D` (zoom, parallax,
   pixel-perfect snapping), **9-slice** with seam-free integer tiling,
   tiled background field.
+- **Main menu UI:** logo panel + title, **Play / Settings / Quit**
+  buttons (mouse hover/press, touch), a demo-scene screen with Back,
+  and a Settings screen (display fullscreen/windowed, FPS cap
+  cycling, current renderer). Esc goes back / exits at the menu.
+  Text is a built-in 5×7 bitmap font in the atlas for now; MSDF text
+  arrives with `0.0.3`.
 - **Lifecycle:** create / resize / rotate / suspend-resume via winit,
   surface loss handled by skipping frames and reconfiguring on resize.
 - **Display:** fullscreen borderless at the monitor's native resolution
@@ -28,6 +34,7 @@ cargo run -p double-chevron                 # GPU window, CPU fallback
 cargo run -p double-chevron -- --cpu        # CPU renderer window
 cargo run -p double-chevron -- --gpu        # require GPU
 cargo run -p double-chevron -- --cpu-shot shot.ppm   # headless CPU frame
+cargo run -p double-chevron -- --screen settings --cpu-shot shot.ppm
 cargo run -p double-chevron -- --gpu-shot shot.ppm   # headless GPU frame
 cargo test --workspace
 ```

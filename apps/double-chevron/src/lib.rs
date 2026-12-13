@@ -8,6 +8,7 @@ pub mod app;
 pub mod gpu;
 pub mod scene;
 pub mod sprite;
+pub mod text;
 
 use std::path::PathBuf;
 
@@ -31,19 +32,31 @@ pub enum Mode {
     /// Interactive window at native display resolution.
     Gui(GuiOptions),
     /// Render one CPU frame offscreen to a PPM and exit (golden images).
-    CpuShot(PathBuf),
+    CpuShot { path: PathBuf, screen: scene::Screen },
     /// Render one GPU frame offscreen to a PPM and exit.
-    GpuShot(PathBuf),
+    GpuShot { path: PathBuf, screen: scene::Screen },
 }
 
 pub fn parse_args(args: &[String]) -> Result<Mode, String> {
     let mut options = GuiOptions::default();
+    let mut shot_screen = scene::Screen::default();
     let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--cpu" => options.forced = Some(RendererKind::Cpu),
             "--gpu" => options.forced = Some(RendererKind::Gpu),
             "--windowed" => options.windowed = true,
+            "--screen" => {
+                let value = iter
+                    .next()
+                    .ok_or("--screen needs menu, playing, or settings")?;
+                shot_screen = match value.as_str() {
+                    "menu" => scene::Screen::Menu,
+                    "playing" => scene::Screen::Playing,
+                    "settings" => scene::Screen::Settings,
+                    other => return Err(format!("unknown screen {other} (menu|playing|settings)")),
+                };
+            }
             "--fps" => {
                 let value = iter
                     .next()
@@ -58,13 +71,19 @@ pub fn parse_args(args: &[String]) -> Result<Mode, String> {
                 let path = iter
                     .next()
                     .ok_or("--cpu-shot needs a path, e.g. --cpu-shot shot.ppm")?;
-                return Ok(Mode::CpuShot(PathBuf::from(path)));
+                return Ok(Mode::CpuShot {
+                    path: PathBuf::from(path),
+                    screen: shot_screen,
+                });
             }
             "--gpu-shot" => {
                 let path = iter
                     .next()
                     .ok_or("--gpu-shot needs a path, e.g. --gpu-shot shot.ppm")?;
-                return Ok(Mode::GpuShot(PathBuf::from(path)));
+                return Ok(Mode::GpuShot {
+                    path: PathBuf::from(path),
+                    screen: shot_screen,
+                });
             }
             "--help" | "-h" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument: {other}\n{USAGE}")),
@@ -73,7 +92,7 @@ pub fn parse_args(args: &[String]) -> Result<Mode, String> {
     Ok(Mode::Gui(options))
 }
 
-pub const USAGE: &str = "usage: double-chevron [--cpu|--gpu] [--windowed] [--fps <hz>] [--cpu-shot <path.ppm>|--gpu-shot <path.ppm>]\n\
+pub const USAGE: &str = "usage: double-chevron [--cpu|--gpu] [--windowed] [--fps <hz>] [--screen <menu|playing|settings>] [--cpu-shot <path.ppm>|--gpu-shot <path.ppm>]\n\
                          \n  (no flags)    fullscreen at screen resolution, fps capped to refresh\n  \
                          --cpu         CPU software renderer\n  \
                          --gpu         require GPU renderer\n  \
@@ -82,8 +101,12 @@ pub const USAGE: &str = "usage: double-chevron [--cpu|--gpu] [--windowed] [--fps
                          --cpu-shot    render one CPU frame to PPM, exit\n  \
                          --gpu-shot    render one GPU frame to PPM, exit";
 
-pub fn run_cpu_shot(path: &std::path::Path) -> Result<(), String> {
-    let scene = scene::build_scene(512, 512, &dc_core::Camera2D::default());
+pub fn run_cpu_shot(path: &std::path::Path, screen: scene::Screen) -> Result<(), String> {
+    let ui = scene::UiState {
+        screen,
+        ..scene::UiState::default()
+    };
+    let scene = scene::build_scene(512, 512, &dc_core::Camera2D::default(), &ui);
     let mut fb = Framebuffer::new(512, 512);
     fb.clear(app::BACKGROUND_RGBA);
     let stats = dc_render_cpu::batch::render_instances(&mut fb, &scene.atlas.image, &scene.instances);
@@ -98,8 +121,8 @@ pub fn run_cpu_shot(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_gpu_shot(path: &std::path::Path) -> Result<(), String> {
-    match gpu::render_offscreen_ppm(path, 512) {
+pub fn run_gpu_shot(path: &std::path::Path, screen: scene::Screen) -> Result<(), String> {
+    match gpu::render_offscreen_ppm(path, 512, screen) {
         Ok(adapter) => {
             println!(
                 "[double-chevron] gpu shot written to {} via {adapter}",

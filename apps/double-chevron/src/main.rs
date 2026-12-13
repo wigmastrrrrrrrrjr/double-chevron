@@ -14,14 +14,14 @@ fn main() -> ExitCode {
             eprintln!("{msg}");
             ExitCode::from(2)
         }
-        Ok(Mode::CpuShot(path)) => match run_cpu_shot(&path) {
+        Ok(Mode::CpuShot { path, screen }) => match run_cpu_shot(&path, screen) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[double-chevron] {e}");
                 ExitCode::FAILURE
             }
         },
-        Ok(Mode::GpuShot(path)) => match run_gpu_shot(&path) {
+        Ok(Mode::GpuShot { path, screen }) => match run_gpu_shot(&path, screen) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[double-chevron] {e}");

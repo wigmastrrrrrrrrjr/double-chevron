@@ -9,13 +9,53 @@ use dc_core::{Camera2D, FramePacer, FrameStats, RendererChoice, RendererKind};
 use dc_render_cpu::batch::{render_instances, SpriteInstance};
 use dc_render_cpu::{Framebuffer, Image};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::gpu::{log, GpuRenderer};
+use crate::scene::{hit_test, ButtonId, Screen, UiState};
 use crate::GuiOptions;
+
+/// Settings-screen FPS choices, cycled by the FPS CAP button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FpsSetting {
+    Refresh,
+    Custom(u32),
+    Uncapped,
+}
+
+impl FpsSetting {
+    fn label(self) -> String {
+        match self {
+            FpsSetting::Refresh => "REFRESH".to_string(),
+            FpsSetting::Custom(hz) => hz.to_string(),
+            FpsSetting::Uncapped => "UNCAPPED".to_string(),
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            FpsSetting::Refresh => FpsSetting::Custom(60),
+            FpsSetting::Custom(60) => FpsSetting::Custom(30),
+            FpsSetting::Custom(_) => FpsSetting::Uncapped,
+            FpsSetting::Uncapped => FpsSetting::Refresh,
+        }
+    }
+
+    fn interval(self, refresh_millihz: u32) -> Option<Duration> {
+        match self {
+            FpsSetting::Refresh => Some(Duration::from_micros(
+                1_000_000_000u64 / u64::from(if refresh_millihz == 0 { 60_000 } else { refresh_millihz }),
+            )),
+            FpsSetting::Custom(hz) => {
+                Some(Duration::from_micros(1_000_000_000u64 / u64::from(hz.max(1))))
+            }
+            FpsSetting::Uncapped => None,
+        }
+    }
+}
 
 pub const BACKGROUND_RGBA: [u8; 4] = [11, 11, 12, 255];
 
@@ -111,6 +151,12 @@ enum Backend {
 struct App {
     options: GuiOptions,
     pacer: FramePacer,
+    screen: Screen,
+    hover: Option<ButtonId>,
+    pressed: Option<ButtonId>,
+    fullscreen_flag: bool,
+    fps_setting: FpsSetting,
+    refresh_millihz: u32,
     choice: Option<RendererChoice>,
     window: Option<Arc<Window>>,
     backend: Option<Backend>,
@@ -121,15 +167,78 @@ struct App {
 
 impl App {
     fn new(options: GuiOptions) -> Self {
+        let fullscreen_flag = !options.windowed;
+        let fps_setting = match options.fps_cap {
+            Some(0) => FpsSetting::Uncapped,
+            Some(hz) => FpsSetting::Custom(hz),
+            None => FpsSetting::Refresh,
+        };
         Self {
             options,
             pacer: FramePacer::new(None),
+            screen: Screen::Menu,
+            hover: None,
+            pressed: None,
+            fullscreen_flag,
+            fps_setting,
+            refresh_millihz: 0,
             choice: None,
             window: None,
             backend: None,
             stats: FrameStats::new(),
             started: Instant::now(),
             last_log: Instant::now(),
+        }
+    }
+
+    fn apply_pacer(&mut self) {
+        self.pacer = FramePacer::new(self.fps_setting.interval(self.refresh_millihz));
+        self.pacer.force_next();
+    }
+
+    fn update_hover(&mut self, x: f32, y: f32) {
+        if let Some(window) = &self.window {
+            let size = window.inner_size();
+            self.hover = hit_test(
+                self.screen,
+                size.width as i32,
+                size.height as i32,
+                x as i32,
+                y as i32,
+            );
+        }
+    }
+
+    fn activate(&mut self, event_loop: &ActiveEventLoop, id: ButtonId) {
+        match id {
+            ButtonId::Play => self.screen = Screen::Playing,
+            ButtonId::Settings => self.screen = Screen::Settings,
+            ButtonId::Back => self.screen = Screen::Menu,
+            ButtonId::Quit => {
+                event_loop.exit();
+                return;
+            }
+            ButtonId::ToggleDisplay => {
+                self.fullscreen_flag = !self.fullscreen_flag;
+                #[cfg(not(target_os = "android"))]
+                if let Some(window) = &self.window {
+                    if self.fullscreen_flag {
+                        let monitor = window.current_monitor();
+                        window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                    } else {
+                        window.set_fullscreen(None);
+                    }
+                }
+            }
+            ButtonId::CycleFps => {
+                self.fps_setting = self.fps_setting.next();
+                self.apply_pacer();
+                log::info(&format!("fps cap set to {}", self.pacer.label()));
+            }
+        }
+        self.pacer.force_next();
+        if let Some(window) = &self.window {
+            window.request_redraw();
         }
     }
 
@@ -146,11 +255,8 @@ impl App {
             .as_ref()
             .and_then(|m| m.refresh_rate_millihertz())
             .unwrap_or(0);
-        self.pacer = match self.options.fps_cap {
-            Some(0) => FramePacer::new(None),
-            Some(hz) => FramePacer::new(Some(Duration::from_micros(1_000_000_000u64 / hz as u64))),
-            None => FramePacer::from_refresh_millihertz(refresh_millihz),
-        };
+        self.refresh_millihz = refresh_millihz;
+        self.apply_pacer();
 
         let mut attributes =
             WindowAttributes::default().with_title(format!(
@@ -241,7 +347,19 @@ impl App {
             zoom: 1.0,
             pixel_perfect: true,
         };
-        let scene = crate::scene::build_scene(size.width as i32, size.height as i32, &camera);
+        let ui = UiState {
+            screen: self.screen,
+            hover: self.hover,
+            pressed: self.pressed,
+            fullscreen: self.fullscreen_flag,
+            fps_label: self.fps_setting.label(),
+            renderer_label: match self.choice.as_ref().map(|c| c.kind) {
+                Some(RendererKind::Cpu) => "CPU",
+                Some(RendererKind::Gpu) => "GPU",
+                None => "AUTO",
+            },
+        };
+        let scene = crate::scene::build_scene(size.width as i32, size.height as i32, &camera, &ui);
         let instance_count = scene.instances.len();
         match &mut self.backend {
             Some(Backend::Gpu(gpu)) => {
@@ -323,7 +441,17 @@ impl ApplicationHandler for App {
                         ..
                     },
                 ..
-            } => event_loop.exit(),
+            } => {
+                if self.screen == Screen::Menu {
+                    event_loop.exit();
+                } else {
+                    self.screen = Screen::Menu;
+                    self.pacer.force_next();
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
@@ -341,6 +469,40 @@ impl ApplicationHandler for App {
                     }
                     self.pacer.force_next();
                     w.request_redraw();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.update_hover(position.x as f32, position.y as f32);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Left {
+                    match state {
+                        ElementState::Pressed => self.pressed = self.hover,
+                        ElementState::Released => {
+                            let pressed = self.pressed.take();
+                            if let (Some(id), Some(hover)) = (pressed, self.hover) {
+                                if id == hover {
+                                    self.activate(event_loop, id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::Touch(touch) => {
+                self.update_hover(touch.location.x as f32, touch.location.y as f32);
+                match touch.phase {
+                    TouchPhase::Started => self.pressed = self.hover,
+                    TouchPhase::Ended => {
+                        let pressed = self.pressed.take();
+                        if let (Some(id), Some(hover)) = (pressed, self.hover) {
+                            if id == hover {
+                                self.activate(event_loop, id);
+                            }
+                        }
+                    }
+                    TouchPhase::Moved => {}
+                    TouchPhase::Cancelled => self.pressed = None,
                 }
             }
             WindowEvent::Resized(size) => {
