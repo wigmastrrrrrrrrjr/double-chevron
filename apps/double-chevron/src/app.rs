@@ -243,6 +243,14 @@ impl App {
     }
 
     fn start(&mut self, event_loop: &ActiveEventLoop) {
+        // Android lifecycle: `resumed` fires again with a *new* window
+        // after every background/foreground cycle. Always rebuild the
+        // window and renderer here, dropping the old surface first —
+        // reusing the previous window's GPU surface is what crashed
+        // the app on its second open.
+        self.backend = None;
+        self.window = None;
+
         // Native-resolution fullscreen (desktop): the surface/framebuffer
         // is sized from the window's physical inner size, which in
         // borderless fullscreen is the monitor's resolution. Android
@@ -410,12 +418,19 @@ impl HardwareFallback {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_none() {
-            self.start(event_loop);
-        }
+        // Every resume may carry a fresh window (notably Android):
+        // always rebuild. `start` drops the previous backend first.
+        self.start(event_loop);
         if let Some(window) = &self.window {
             window.request_redraw();
         }
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        // Surface is gone (Android backgrounded). Drop the backend
+        // now; `resumed` recreates it against the next window instead
+        // of presenting to a dead surface.
+        self.backend = None;
     }
 
     fn window_event(
@@ -545,4 +560,8 @@ pub fn run_android(app: android_activity::AndroidApp) {
     let mut options = GuiOptions::default();
     options.fps_cap = Some(0);
     run_with_event_loop(options, event_loop);
+    // The event loop has exited (Quit/Back). End the process instead of
+    // returning into a cached process whose next activity would spin up
+    // a second event loop in-process — clean slate on next launch.
+    std::process::exit(0);
 }
