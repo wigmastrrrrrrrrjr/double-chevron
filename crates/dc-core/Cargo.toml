@@ -1,0 +1,11 @@
+[package]
+name = "dc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Double Chevron core: time, frame stats, shared types"
+
+[lints]
+workspace = true
+
+[dependencies]

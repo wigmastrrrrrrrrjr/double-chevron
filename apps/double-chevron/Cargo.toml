@@ -1,0 +1,62 @@
+[package]
+name = "double-chevron"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Double Chevron engine — 0.0.1 First Light app (wgpu + CPU fallback)"
+publish = false
+
+[lib]
+name = "double_chevron"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dc-core = { path = "../../crates/dc-core" }
+dc-render-cpu = { path = "../../crates/dc-render-cpu" }
+wgpu = "=24.0.5"
+winit = "=0.30.13"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.3"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+softbuffer = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+winit = { version = "=0.30.13", features = ["android-native-activity"] }
+
+[lints]
+workspace = true
+
+[package.metadata.android]
+package = "com.doublechevron.firstlight"
+apk_name = "double-chevron"
+build_targets = ["aarch64-linux-android"]
+use_aapt2 = true
+include_cplusplus_shared = true
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 35
+
+[package.metadata.android.signing.release]
+# Public demo signing key. Replace this before publishing anything real.
+path = "release.keystore"
+keystore_password = "android"
+
+[package.metadata.android.application]
+label = "Double Chevron"
+has_code = false
+
+[[package.metadata.android.application.activity]]
+name = "android.app.NativeActivity"
+exported = true
+config_changes = "orientation|keyboardHidden|screenSize"
+
+[[package.metadata.android.application.activity.meta_data]]
+name = "android.app.lib_name"
+value = "double_chevron"
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.MAIN"]
+categories = ["android.intent.category.LAUNCHER"]

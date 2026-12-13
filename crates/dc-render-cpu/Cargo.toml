@@ -1,0 +1,11 @@
+[package]
+name = "dc-render-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Double Chevron CPU software 2D rasterizer (fallback backend)"
+
+[lints]
+workspace = true
+
+[dependencies]

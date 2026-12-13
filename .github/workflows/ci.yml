@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NDK_VERSION: "30.0.16248370"
+
+jobs:
+  test:
+    name: Workspace tests + headless CPU shot
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-tests
+      - name: Install desktop window dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev
+      - run: cargo test --workspace
+      - name: Headless CPU frame (golden path)
+        run: |
+          cargo run -p double-chevron -- --cpu-shot /tmp/cpu-shot.ppm
+          test -s /tmp/cpu-shot.ppm
+          head -c 20 /tmp/cpu-shot.ppm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpu-shot-ppm
+          path: /tmp/cpu-shot.ppm
+
+  android:
+    name: Build arm64 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Locate Android SDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          SDKMANAGER=$(find "$SDK/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | head -n 1)
+          test -n "$SDKMANAGER"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+      - name: Install Android platform, build tools and NDK
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-aarch64
+      - name: Install cargo-apk2
+        run: cargo install cargo-apk2 --version 1.6.0
+      - name: Build APK
+        run: cargo apk2 build --release --target aarch64-linux-android --lib --manifest-path apps/double-chevron/Cargo.toml
+      - name: Collect APK
+        run: |
+          set -euo pipefail
+          find . -path ./target -prune -o -name '*.apk' -type f -print
+          APK=$(find . -name 'double-chevron.apk' -type f | head -n 1)
+          test -n "$APK"
+          mkdir -p dist
+          cp "$APK" dist/double-chevron.apk
+          sha256sum dist/double-chevron.apk | tee dist/double-chevron.apk.sha256
+          ls -lh dist/
+      - name: Verify APK signature
+        run: |
+          set -euo pipefail
+          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -type f -name apksigner | sort | tail -n 1)
+          "$APKSIGNER" verify --print-certs dist/double-chevron.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: double-chevron-0.0.1-apk
+          path: |
+            dist/double-chevron.apk
+            dist/double-chevron.apk.sha256
