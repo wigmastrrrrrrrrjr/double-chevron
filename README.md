@@ -14,6 +14,12 @@ development; `0.0.1` First Light is released):
   tiled background field.
 - **Lifecycle:** create / resize / rotate / suspend-resume via winit,
   surface loss handled by skipping frames and reconfiguring on resize.
+- **Display:** fullscreen borderless at the monitor's native resolution
+  by default (surface/framebuffer sized in physical pixels); frame rate
+  capped to the display refresh rate — FIFO vsync on GPU, a pacer with
+  `WaitUntil` deadlines on CPU. `--windowed` for a 960×640 window,
+  `--fps <hz>` to override the cap (`0` = uncapped), **F11** toggles
+  fullscreen, **Esc** exits.
 
 ## Run (desktop)
 

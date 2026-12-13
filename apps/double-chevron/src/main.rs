@@ -28,8 +28,8 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Ok(Mode::Gui { forced }) => {
-            match forced {
+        Ok(Mode::Gui(options)) => {
+            match options.forced {
                 Some(RendererKind::Cpu) => {
                     println!("[double-chevron] CPU renderer requested (--cpu)")
                 }
@@ -38,7 +38,20 @@ fn main() -> ExitCode {
                 }
                 None => println!("[double-chevron] renderer auto-select: GPU, CPU fallback"),
             }
-            double_chevron::app::run(forced);
+            println!(
+                "[double-chevron] {} | fps cap: {}",
+                if options.windowed {
+                    "windowed 960x640"
+                } else {
+                    "fullscreen at screen resolution"
+                },
+                match options.fps_cap {
+                    Some(0) => "uncapped".to_string(),
+                    Some(hz) => format!("{hz} Hz"),
+                    None => "display refresh rate".to_string(),
+                }
+            );
+            double_chevron::app::run(options);
             ExitCode::SUCCESS
         }
     }

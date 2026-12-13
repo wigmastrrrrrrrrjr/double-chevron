@@ -3,18 +3,19 @@
 //! the software framebuffer through `softbuffer` on desktop.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use dc_core::{Camera2D, FrameStats, RendererChoice, RendererKind};
+use dc_core::{Camera2D, FramePacer, FrameStats, RendererChoice, RendererKind};
 use dc_render_cpu::batch::{render_instances, SpriteInstance};
 use dc_render_cpu::{Framebuffer, Image};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::gpu::{log, GpuRenderer};
+use crate::GuiOptions;
 
 pub const BACKGROUND_RGBA: [u8; 4] = [11, 11, 12, 255];
 
@@ -108,7 +109,8 @@ enum Backend {
 }
 
 struct App {
-    forced: Option<RendererKind>,
+    options: GuiOptions,
+    pacer: FramePacer,
     choice: Option<RendererChoice>,
     window: Option<Arc<Window>>,
     backend: Option<Backend>,
@@ -118,9 +120,10 @@ struct App {
 }
 
 impl App {
-    fn new(forced: Option<RendererKind>) -> Self {
+    fn new(options: GuiOptions) -> Self {
         Self {
-            forced,
+            options,
+            pacer: FramePacer::new(None),
             choice: None,
             window: None,
             backend: None,
@@ -131,18 +134,55 @@ impl App {
     }
 
     fn start(&mut self, event_loop: &ActiveEventLoop) {
-        let window = Arc::new(
-            event_loop
-                .create_window(
-                    WindowAttributes::default()
-                        .with_title(format!("Double Chevron {} — Sprite Core", crate::VERSION))
-                        .with_inner_size(winit::dpi::LogicalSize::new(960.0, 640.0)),
-                )
-                .expect("create window"),
-        );
+        // Native-resolution fullscreen (desktop): the surface/framebuffer
+        // is sized from the window's physical inner size, which in
+        // borderless fullscreen is the monitor's resolution. Android
+        // surfaces are already full-screen. --windowed keeps a plain
+        // 960x640 window for development.
+        let monitor = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next());
+        let refresh_millihz = monitor
+            .as_ref()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .unwrap_or(0);
+        self.pacer = match self.options.fps_cap {
+            Some(0) => FramePacer::new(None),
+            Some(hz) => FramePacer::new(Some(Duration::from_micros(1_000_000_000u64 / hz as u64))),
+            None => FramePacer::from_refresh_millihertz(refresh_millihz),
+        };
+
+        let mut attributes =
+            WindowAttributes::default().with_title(format!(
+                "Double Chevron {} — Sprite Core",
+                crate::VERSION
+            ));
+        #[cfg(not(target_os = "android"))]
+        if !self.options.windowed {
+            if let Some(monitor) = &monitor {
+                // Size explicitly as well as fullscreen: without a window
+                // manager the fullscreen state alone won't resize us.
+                attributes = attributes
+                    .with_inner_size(monitor.size())
+                    .with_fullscreen(Some(Fullscreen::Borderless(Some(monitor.clone()))));
+            }
+        }
+        if self.options.windowed {
+            attributes = attributes.with_inner_size(winit::dpi::LogicalSize::new(960.0, 640.0));
+        }
+        let window = Arc::new(event_loop.create_window(attributes).expect("create window"));
+        let physical = window.inner_size();
+        log::info(&format!(
+            "display {}x{} (refresh {:.0} Hz), frame cap: {}, mode: {}",
+            physical.width,
+            physical.height,
+            refresh_millihz as f32 / 1000.0,
+            self.pacer.label(),
+            if self.options.windowed { "windowed" } else { "fullscreen" }
+        ));
 
         let atlas_image = crate::scene::build_atlas().image;
-        let backend = match self.forced {
+        let backend = match self.options.forced {
             Some(RendererKind::Cpu) => {
                 HardwareFallback::cpu(window.clone(), "user forced --cpu")
             }
@@ -176,7 +216,7 @@ impl App {
         self.window = Some(window);
     }
 
-    fn draw(&mut self) {
+    fn draw(&mut self, event_loop: &ActiveEventLoop) {
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -184,7 +224,16 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        let started = Instant::now();
+        let frame_started = Instant::now();
+        // Frame-rate cap: at most one frame per refresh interval.
+        // GPU presentation itself is FIFO vsync; the pacer keeps the
+        // CPU path (and uncapped drivers) honest and avoids busy-spin.
+        if !self.pacer.should_render(frame_started) {
+            if let Some(deadline) = self.pacer.next_deadline() {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
+            return;
+        }
         // Slow pixel-perfect camera pan (world units), deterministic per run second.
         let t = self.started.elapsed().as_secs_f32();
         let camera = Camera2D {
@@ -210,13 +259,20 @@ impl App {
             }
             None => return,
         }
-        self.stats.record(started.elapsed().as_secs_f32() * 1000.0);
+        self.pacer.frame_finished(frame_started);
+        match self.pacer.next_deadline() {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Poll),
+        }
+        self.stats.record(frame_started.elapsed().as_secs_f32() * 1000.0);
         if self.stats.frames().is_multiple_of(60) {
             let kind = self.choice.as_ref().map(|c| c.kind.label()).unwrap_or("?");
             window.set_title(&format!(
-                "Double Chevron {} — Sprite Core [{}] | {} sprites, 1 draw call | {}",
+                "Double Chevron {} — Sprite Core [{}] | {}x{} | {} sprites, 1 draw call | {}",
                 crate::VERSION,
                 kind,
+                size.width,
+                size.height,
                 instance_count,
                 self.stats.title_suffix()
             ));
@@ -268,31 +324,51 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => event_loop.exit(),
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        state: ElementState::Pressed,
+                        logical_key: Key::Named(NamedKey::F11),
+                        ..
+                    },
+                ..
+            } => {
+                if let Some(w) = self.window.clone() {
+                    if w.fullscreen().is_some() {
+                        w.set_fullscreen(None);
+                    } else {
+                        w.set_fullscreen(Some(Fullscreen::Borderless(w.current_monitor())));
+                    }
+                    self.pacer.force_next();
+                    w.request_redraw();
+                }
+            }
             WindowEvent::Resized(size) => {
                 if let Some(Backend::Gpu(gpu)) = &mut self.backend {
                     gpu.resize(size.width, size.height);
                 }
+                self.pacer.force_next();
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
             }
-            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::RedrawRequested => self.draw(event_loop),
             _ => {}
         }
     }
 }
 
-fn run_with_event_loop(forced: Option<RendererKind>, event_loop: EventLoop<()>) {
-    let mut app = App::new(forced);
+fn run_with_event_loop(options: GuiOptions, event_loop: EventLoop<()>) {
+    let mut app = App::new(options);
     if let Err(e) = event_loop.run_app(&mut app) {
         log::info(&format!("event loop exited with error: {e:?}"));
     }
 }
 
 /// Desktop entry point.
-pub fn run(forced: Option<RendererKind>) {
+pub fn run(options: GuiOptions) {
     let event_loop = EventLoop::new().expect("create event loop");
-    run_with_event_loop(forced, event_loop);
+    run_with_event_loop(options, event_loop);
 }
 
 /// Android entry point, called from `android_main` (see lib.rs).
@@ -302,5 +378,9 @@ pub fn run_android(app: android_activity::AndroidApp) {
     let mut builder = EventLoop::builder();
     builder.with_android_app(app);
     let event_loop = builder.build().expect("create android event loop");
-    run_with_event_loop(None, event_loop);
+    // Android surfaces are full-screen at display resolution already;
+    // presentation is FIFO vsync, so leave the pacer uncapped there.
+    let mut options = GuiOptions::default();
+    options.fps_cap = Some(0);
+    run_with_event_loop(options, event_loop);
 }

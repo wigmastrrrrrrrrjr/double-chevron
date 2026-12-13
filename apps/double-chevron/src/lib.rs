@@ -16,10 +16,20 @@ use dc_render_cpu::Framebuffer;
 
 pub const VERSION: &str = "0.0.2";
 
+#[derive(Debug, Clone, Default)]
+pub struct GuiOptions {
+    pub forced: Option<RendererKind>,
+    /// Fullscreen at native screen resolution (default) vs windowed.
+    pub windowed: bool,
+    /// Frame-rate cap override in Hz. `Some(0)` = uncapped,
+    /// `None` = cap to the display refresh rate.
+    pub fps_cap: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Mode {
-    /// Interactive window; `forced` pins a backend when the user asked.
-    Gui { forced: Option<RendererKind> },
+    /// Interactive window at native display resolution.
+    Gui(GuiOptions),
     /// Render one CPU frame offscreen to a PPM and exit (golden images).
     CpuShot(PathBuf),
     /// Render one GPU frame offscreen to a PPM and exit.
@@ -27,12 +37,23 @@ pub enum Mode {
 }
 
 pub fn parse_args(args: &[String]) -> Result<Mode, String> {
-    let mut forced: Option<RendererKind> = None;
+    let mut options = GuiOptions::default();
     let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--cpu" => forced = Some(RendererKind::Cpu),
-            "--gpu" => forced = Some(RendererKind::Gpu),
+            "--cpu" => options.forced = Some(RendererKind::Cpu),
+            "--gpu" => options.forced = Some(RendererKind::Gpu),
+            "--windowed" => options.windowed = true,
+            "--fps" => {
+                let value = iter
+                    .next()
+                    .ok_or("--fps needs a number, e.g. --fps 60 (0 = uncapped)")?;
+                options.fps_cap = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("--fps needs a whole number, got {value}"))?,
+                );
+            }
             "--cpu-shot" => {
                 let path = iter
                     .next()
@@ -49,13 +70,15 @@ pub fn parse_args(args: &[String]) -> Result<Mode, String> {
             other => return Err(format!("unknown argument: {other}\n{USAGE}")),
         }
     }
-    Ok(Mode::Gui { forced })
+    Ok(Mode::Gui(options))
 }
 
-pub const USAGE: &str = "usage: double-chevron [--cpu|--gpu] [--cpu-shot <path.ppm>|--gpu-shot <path.ppm>]\n\
-                         \n  (no flags)    GPU window (CPU fallback if GPU init fails)\n  \
-                         --cpu         CPU software renderer window\n  \
-                         --gpu         require GPU window\n  \
+pub const USAGE: &str = "usage: double-chevron [--cpu|--gpu] [--windowed] [--fps <hz>] [--cpu-shot <path.ppm>|--gpu-shot <path.ppm>]\n\
+                         \n  (no flags)    fullscreen at screen resolution, fps capped to refresh\n  \
+                         --cpu         CPU software renderer\n  \
+                         --gpu         require GPU renderer\n  \
+                         --windowed    960x640 window instead of fullscreen\n  \
+                         --fps <hz>    frame cap override (0 = uncapped)\n  \
                          --cpu-shot    render one CPU frame to PPM, exit\n  \
                          --gpu-shot    render one GPU frame to PPM, exit";
 

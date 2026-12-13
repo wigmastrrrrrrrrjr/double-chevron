@@ -3,7 +3,7 @@
 //! Kept deliberately tiny for 0.0.1: a wall-clock frame timer and rolling
 //! frame statistics. No platform or GPU code lives here.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Rolling frame-time statistics, updated once per presented frame.
 #[derive(Debug, Clone)]
@@ -174,6 +174,82 @@ impl Camera2D {
     }
 }
 
+/// Caps the frame rate to a target (display refresh rate by default).
+///
+/// The GUI loop asks `should_render` before drawing; when it returns
+/// false the caller sleeps until `next_deadline` (winit `WaitUntil`)
+/// instead of busy-spinning. `None` interval means uncapped.
+#[derive(Debug, Clone)]
+pub struct FramePacer {
+    interval: Option<Duration>,
+    next_frame_at: Option<Instant>,
+    force_next: bool,
+}
+
+impl FramePacer {
+    pub fn new(interval: Option<Duration>) -> Self {
+        Self {
+            interval,
+            next_frame_at: None,
+            force_next: false,
+        }
+    }
+
+    /// Interval for a refresh rate in millihertz (0 = unknown -> 60 Hz).
+    pub fn from_refresh_millihertz(millihz: u32) -> Self {
+        let hz = if millihz == 0 { 60_000 } else { millihz };
+        Self::new(Some(Duration::from_micros(1_000_000_000u64 / hz as u64)))
+    }
+
+    pub fn interval(&self) -> Option<Duration> {
+        self.interval
+    }
+
+    pub fn is_capped(&self) -> bool {
+        self.interval.is_some()
+    }
+
+    /// Target frame rate label for titles/logs ("60 Hz", "uncapped").
+    pub fn label(&self) -> String {
+        match self.interval {
+            Some(d) if !d.is_zero() => {
+                let hz = 1_000_000_000f64 / d.as_nanos() as f64;
+                format!("{hz:.0} Hz cap")
+            }
+            _ => "uncapped".to_string(),
+        }
+    }
+
+    /// Next allowed render time, for `ControlFlow::WaitUntil`.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.next_frame_at
+    }
+
+    /// Force the next frame regardless of the deadline (e.g. on resize).
+    pub fn force_next(&mut self) {
+        self.force_next = true;
+    }
+
+    pub fn should_render(&mut self, now: Instant) -> bool {
+        if self.force_next {
+            self.force_next = false;
+            return true;
+        }
+        match (self.interval, self.next_frame_at) {
+            (Some(_), Some(next)) => now >= next,
+            _ => true,
+        }
+    }
+
+    /// Call after a frame is presented; schedules the next allowed frame
+    /// one interval after this frame *started* so the cadence stays even.
+    pub fn frame_finished(&mut self, frame_started: Instant) {
+        if let Some(interval) = self.interval {
+            self.next_frame_at = Some(frame_started + interval);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +289,40 @@ mod tests {
         let cam = Camera2D::new([0.4, 0.6], 1.0);
         let p = cam.screen_position([0.0, 0.0], 801.0, 601.0, 1.0);
         assert_eq!(p, [400.0, 300.0]); // 400.1 / 299.9 snapped
+    }
+
+    #[test]
+    fn pacer_caps_at_refresh_rate() {
+        let mut pacer = FramePacer::from_refresh_millihertz(60_000);
+        assert!(pacer.is_capped());
+        assert_eq!(pacer.label(), "60 Hz cap");
+        let t0 = Instant::now();
+        assert!(pacer.should_render(t0));
+        pacer.frame_finished(t0);
+        // Immediately after a frame: not yet, deadline is ~16.7ms out.
+        assert!(!pacer.should_render(t0));
+        assert!(pacer.should_render(t0 + Duration::from_millis(17)));
+        assert_eq!(pacer.next_deadline(), Some(t0 + Duration::from_micros(16_666)));
+    }
+
+    #[test]
+    fn pacer_unknown_refresh_defaults_to_60hz_and_force_wins() {
+        let mut pacer = FramePacer::from_refresh_millihertz(0);
+        let t0 = Instant::now();
+        pacer.frame_finished(t0);
+        assert!(!pacer.should_render(t0));
+        pacer.force_next();
+        assert!(pacer.should_render(t0));
+    }
+
+    #[test]
+    fn pacer_uncapped_never_blocks() {
+        let mut pacer = FramePacer::new(None);
+        assert!(!pacer.is_capped());
+        assert_eq!(pacer.label(), "uncapped");
+        let t0 = Instant::now();
+        pacer.frame_finished(t0);
+        assert!(pacer.should_render(t0));
+        assert_eq!(pacer.next_deadline(), None);
     }
 }
